@@ -1,0 +1,39 @@
+name: SGLang PR 53511 CPU verification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - check_sglang_53511_remote.py
+      - .github/workflows/verify.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      BASE_REVISION: cb4d34b2929d007d6921e073d1e90414ed0b8c12
+      PR_REVISION: b1a04ee106a2bd4b962a359daff44c6b1311558d
+    steps:
+      - name: Check out the test harness
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Fetch the pinned public SGLang revisions
+        run: |
+          git init --bare sglang
+          git -C sglang remote add origin https://github.com/sgl-project/sglang.git
+          git -C sglang fetch --no-tags --depth=1 origin "$BASE_REVISION"
+          git -C sglang fetch --no-tags --depth=1 origin refs/pull/53511/head:refs/heads/review
+          test "$(git -C sglang rev-parse refs/heads/review)" = "$PR_REVISION"
+      - name: Set up one CPU-only Python environment
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/sglang-check"
+          "$RUNNER_TEMP/sglang-check/bin/python" -m pip install --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu'
+      - name: Compare scheduling decisions and check explicit edge cases
+        run: |
+          "$RUNNER_TEMP/sglang-check/bin/python" -u check_sglang_53511_remote.py sglang "$BASE_REVISION" "$PR_REVISION"
