@@ -1,0 +1,104 @@
+name: PyTorch 207085 CPU reproduction
+
+on:
+  push:
+    branches: [pytorch-207085-cpu-repro]
+    paths: [.github/workflows/pytorch-207085.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU-only dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --pre torch --index-url https://download.pytorch.org/whl/nightly/cpu
+          python -m pip install onnx onnxscript onnxruntime numpy
+          python -m pip freeze
+      - name: Check exported graphs and runtime values
+        run: |
+          python -u - <<'PY'
+          import json
+          import numpy as np
+          import onnx
+          import onnxruntime as ort
+          import torch
+          import torch.nn.functional as F
+
+          print("VERSIONS", json.dumps({
+              "torch": torch.__version__, "torch_commit": torch.version.git_version,
+              "onnx": onnx.__version__, "ort": ort.__version__,
+          }))
+
+          class Model(torch.nn.Module):
+              def __init__(self, fn):
+                  super().__init__()
+                  self.fn = fn
+
+              def forward(self, x):
+                  return self.fn(x)
+
+          cases = {
+              "plain_return": lambda x: x,
+              "contiguous": lambda x: x.contiguous(),
+              "conj": lambda x: torch.conj(x),
+              "positive": lambda x: torch.positive(x),
+              "dropout_eval": lambda x: F.dropout(x, training=False),
+              "detach_control": lambda x: x.detach(),
+              "clone_control": lambda x: x.clone(),
+          }
+          x = torch.arange(4, dtype=torch.float32)
+          results = []
+          for optimize in (False, True):
+              for name, fn in cases.items():
+                  result = {"case": name, "optimize": optimize}
+                  model = Model(fn).eval()
+                  try:
+                      program = torch.onnx.export(
+                          model, (x,), dynamo=True, input_names=["x"],
+                          opset_version=18, optimize=optimize, verbose=False,
+                      )
+                      proto = program.model_proto
+                      result["inputs"] = [v.name for v in proto.graph.input]
+                      result["nodes"] = [
+                          [n.op_type, list(n.input), list(n.output)]
+                          for n in proto.graph.node
+                      ]
+                  except Exception as exc:
+                      result.update(status="EXPORT_ERROR", error=repr(exc))
+                      results.append(result)
+                      print("RESULT", json.dumps(result))
+                      continue
+                  try:
+                      onnx.checker.check_model(proto, full_check=True)
+                  except Exception as exc:
+                      result.update(status="INVALID_ONNX", error=repr(exc))
+                      results.append(result)
+                      print("RESULT", json.dumps(result))
+                      continue
+                  try:
+                      session = ort.InferenceSession(
+                          proto.SerializeToString(), providers=["CPUExecutionProvider"]
+                      )
+                      actual = session.run(None, {"x": x.numpy()})[0]
+                      expected = model(x).detach().numpy()
+                      if actual.dtype != expected.dtype:
+                          raise AssertionError(f"dtype {actual.dtype} != {expected.dtype}")
+                      np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+                      result["status"] = "PASS"
+                  except Exception as exc:
+                      result.update(status="RUNTIME_ERROR", error=repr(exc))
+                  results.append(result)
+                  print("RESULT", json.dumps(result))
+          failures = sum(r["status"] != "PASS" for r in results)
+          print("SUMMARY", json.dumps({"total": len(results), "failures": failures}))
+          raise SystemExit(1 if failures else 0)
+          PY
